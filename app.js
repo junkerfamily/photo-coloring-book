@@ -1,7 +1,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const FONT = '"Arial Rounded MT Bold", ui-rounded, "Hiragino Maru Gothic ProN", "Varela Round", "Trebuchet MS", system-ui, sans-serif';
-const PHOTO_SIZE = 1100; // longest side the line drawing is worked out at
+const PHOTO_SIZE = 2000; // longest side of a saved photo (face close-ups need the detail)
+const DRAW_SIZE = 1100;  // longest side the quick drawing is worked out at
+// The artist needs a lot of memory, so phones and tablets use a smaller picture.
+const ARTIST_SIZE = navigator.maxTouchPoints > 0 ? 768 : 1024;
 
 /* ---------- Heading, colored in with crayons ---------- */
 {
@@ -40,7 +43,8 @@ async function store(mode, fn) {
 const putPages = (...list) => store('readwrite', s => { list.forEach(p => s.put(p)); })
   .catch(() => toast('This device is out of room, so the page may not be here next time.'));
 
-// page: { id, order, photo: Blob, art: Blob, w, h, detail, thick, strokes, caption }
+// page: { id, order, photo: Blob, art: Blob, w, h, detail, thick, strokes, caption,
+//         mode: 'quick' | 'artist', full, faces, log }   (last four missing on older pages)
 let pages = [];
 
 /* ---------- Small helpers ---------- */
@@ -74,23 +78,67 @@ async function loadImage(blob) {
   finally { setTimeout(() => URL.revokeObjectURL(url), 10000); }
 }
 
-/* ---------- Line drawing worker ---------- */
-const worker = new Worker('lineart.js');
-const waiting = new Map();
-let jobId = 0;
-worker.onmessage = ({ data }) => {
-  const p = waiting.get(data.id);
-  waiting.delete(data.id);
-  if (p) data.error ? p.no(new Error(data.error)) : p.ok(data);
-};
-worker.onerror = () => { waiting.forEach(p => p.no(new Error('worker failed'))); waiting.clear(); };
-function draw(msg, transfer = []) {
-  return new Promise((ok, no) => {
-    const id = ++jobId;
-    waiting.set(id, { ok, no });
-    worker.postMessage({ id, ...msg }, transfer);
-  });
+/* ---------- Drawing workers ---------- */
+function helper(file) {
+  let worker = null, lastId = 0;
+  const waiting = new Map();
+  const stop = why => {
+    if (worker) worker.terminate();
+    worker = null;
+    const list = [...waiting.values()];
+    waiting.clear();
+    list.forEach(p => p.no(new Error(why)));
+  };
+  return {
+    stop,
+    idle: () => !waiting.size,
+    ask(msg, transfer = [], onProgress) {
+      if (!worker) {
+        worker = new Worker(file);
+        worker.onmessage = ({ data }) => {
+          const p = waiting.get(data.id);
+          if (!p) return;
+          if ('progress' in data) { if (p.onProgress) p.onProgress(data.progress); return; }
+          waiting.delete(data.id);
+          data.error ? p.no(new Error(data.error)) : p.ok(data);
+        };
+        worker.onerror = () => stop('worker failed');
+      }
+      return new Promise((ok, no) => {
+        const id = ++lastId;
+        waiting.set(id, { ok, no, onProgress });
+        worker.postMessage({ id, ...msg }, transfer);
+      });
+    },
+  };
 }
+const quickDrawer = helper('lineart.js'), artist = helper('artist.js');
+
+// Have the artist draw part of a photo. Sizes are in photo pixels.
+async function artistDraw(photo, x, y, w, h, size) {
+  const s = size / Math.max(w, h), W = Math.max(16, Math.round(w * s / 8) * 8), H = Math.max(16, Math.round(h * s / 8) * 8);
+  const c = makeCanvas(W, H), g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(photo, x, y, w, h, 0, 0, W, H);
+  const rgba = g.getImageData(0, 0, W, H).data.buffer;
+  const started = Date.now();
+  let loading = true;
+  const tick = setInterval(() => {
+    if (!loading) say(`The artist is drawing… ${Math.round((Date.now() - started) / 1000)} seconds. This can take a minute.`);
+  }, 1000);
+  try {
+    say('The artist is getting ready…');
+    const p = artist.ask({ type: 'run', rgba, w: W, h: H }, [rgba], done => {
+      loading = done < 1;
+      if (loading) say(`The artist is packing the crayons… ${Math.round(done * 100)}%. This big download only happens once.`);
+    });
+    if (artist.ready) loading = false;
+    const { lines } = await p;
+    artist.ready = true;
+    return { w: W, h: H, data: lines };
+  } finally { clearInterval(tick); }
+}
+function say(text) { $('working').textContent = text; $('working').hidden = false; }
 
 /* ---------- Laying out a printed page ---------- */
 function outlinedText(g, text, x, y, size, maxW) {
@@ -259,7 +307,7 @@ $('shutter').onclick = async () => {
   }
   $('count').textContent = '';
   if (!v.videoWidth) { $('shutter').disabled = false; return; }
-  const shot = shrink(v, v.videoWidth, v.videoHeight);
+  const shot = shrink(v, v.videoWidth, v.videoHeight, PHOTO_SIZE);
   $('camera').close();
   newPage(shot);
 };
@@ -275,11 +323,11 @@ $('file').onchange = async () => {
   if (!f) return;
   try {
     const img = await loadImage(f);
-    newPage(shrink(img, img.naturalWidth, img.naturalHeight));
+    newPage(shrink(img, img.naturalWidth, img.naturalHeight, PHOTO_SIZE));
   } catch { toast("That photo couldn't be opened. Try a different one."); }
 };
-function shrink(src, w, h) {
-  const s = Math.min(1, PHOTO_SIZE / Math.max(w, h)), c = makeCanvas(Math.max(8, w * s), Math.max(8, h * s)), g = c.getContext('2d');
+function shrink(src, w, h, limit) {
+  const s = Math.min(1, limit / Math.max(w, h)), c = makeCanvas(Math.max(8, w * s), Math.max(8, h * s)), g = c.getContext('2d');
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
   g.imageSmoothingQuality = 'high';
   g.drawImage(src, 0, 0, c.width, c.height);
@@ -287,116 +335,205 @@ function shrink(src, w, h) {
 }
 
 /* ---------- Editor ---------- */
-let ed = null; // { page, isNew, key, lines, strokes, ready }
+// ed: { page, isNew, key, photo: canvas, px, lines, ready, mode, full, faces, strokes, log }
+// log remembers the order of eraser strokes ('s') and faces ('f') for Undo.
+let ed = null;
 let edRun = 0;
-async function newPage(canvas) {
-  const photo = await toBlob(canvas, 'image/jpeg', 0.92);
-  openEditor({ id: Date.now() + '-' + Math.random().toString(36).slice(2, 7), photo, w: canvas.width, h: canvas.height, detail: 0.3, thick: 0.5, strokes: [], caption: '' }, canvas, true);
+async function newPage(photo) {
+  const blob = await toBlob(photo, 'image/jpeg', 0.92), s = Math.min(1, DRAW_SIZE / Math.max(photo.width, photo.height));
+  openEditor({
+    id: Date.now() + '-' + Math.random().toString(36).slice(2, 7), photo: blob,
+    w: Math.max(8, Math.round(photo.width * s)), h: Math.max(8, Math.round(photo.height * s)),
+    detail: 0.3, thick: 0.5, strokes: [], caption: '', mode: 'quick', full: null, faces: [],
+  }, photo, true);
 }
 async function editPage(p) {
   try {
     const img = await loadImage(p.photo);
-    openEditor(p, shrink(img, img.naturalWidth, img.naturalHeight), false);
-  } catch { toast("That page couldn't be opened."); }
+    openEditor(p, shrink(img, img.naturalWidth, img.naturalHeight, PHOTO_SIZE), false);
+  } catch (e) { console.error(e); toast("That page couldn't be opened."); }
 }
-function openEditor(page, canvas, isNew) {
-  const px = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
-  ed = { page, isNew, key: page.id + ':' + (++edRun), px, lines: null, strokes: page.strokes.slice(), ready: false };
+function openEditor(page, photo, isNew) {
+  const small = makeCanvas(page.w, page.h), g = small.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(photo, 0, 0, page.w, page.h);
+  const strokes = page.strokes.slice(), faces = (page.faces || []).slice();
+  ed = {
+    page, isNew, photo, strokes, faces, key: page.id + ':' + (++edRun),
+    px: g.getImageData(0, 0, page.w, page.h), lines: null, ready: false,
+    mode: page.mode || 'quick', full: page.full || null,
+    log: page.log ? page.log.slice() : strokes.map(() => 's'),
+  };
   $('detail').value = page.detail; $('thick').value = page.thick; $('caption').value = page.caption;
   $('save').textContent = isNew ? 'Add to my book' : 'Save';
   $('cancel').textContent = isNew ? 'Throw away' : 'Cancel';
-  $('art').width = canvas.width * 2; $('art').height = canvas.height * 2;
-  setEraser(false);
+  $('art').width = page.w * 2; $('art').height = page.h * 2;
+  setTool(null);
   $('editor').showModal();
   redraw();
 }
+
+async function makeLines(e) {
+  const detail = +$('detail').value, thick = +$('thick').value, { w, h } = e.page;
+  if (e.mode === 'quick') {
+    say('Drawing your page…');
+    const msg = { key: e.key, w, h, detail, thick }, send = [];
+    if (e.px) { send.push(msg.rgba = e.px.data.buffer); e.px = null; }
+    return quickDrawer.ask(msg, send);
+  }
+  const P = e.photo;
+  if (!e.full) e.full = await artistDraw(P, 0, 0, P.width, P.height, ARTIST_SIZE);
+  for (const f of e.faces) if (!f.data) {
+    Object.assign(f, await artistDraw(P, f.cx * P.width, f.cy * P.width, f.cw * P.width, f.ch * P.width, 512));
+  }
+  say('Finishing your page…');
+  return artist.ask({ type: 'compose', full: e.full, faces: e.faces, W: w * 2, H: h * 2, detail, thick });
+}
 let busy = false, again = false;
 async function redraw() {
-  if (busy) { again = true; return; }
+  again = true;
+  if (busy) return;
   busy = true;
-  do {
+  while (again && ed) {
     again = false;
     const e = ed;
-    if (!e) break;
-    $('working').hidden = false; $('save').disabled = true;
-    const msg = { key: e.key, w: e.page.w, h: e.page.h, detail: +$('detail').value, thick: +$('thick').value };
-    let send = [];
-    if (e.px) { msg.rgba = e.px.data.buffer; msg.w = e.px.width; msg.h = e.px.height; send = [msg.rgba]; e.px = null; }
+    controls();
     try {
-      const r = await draw(msg, send);
+      const r = await makeLines(e);
       if (ed !== e) { again = true; continue; }
       const c = makeCanvas(r.w, r.h);
       c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.rgba), r.w, r.h), 0, 0);
       e.lines = c; e.ready = true;
       paint();
     } catch (err) {
+      if (ed !== e) { again = true; continue; }
       console.error(err);
-      if (ed === e) toast("Something went wrong drawing that one. Try another picture.");
+      if (e.mode === 'artist') {
+        artist.stop('restart'); artist.ready = false; // a failed worker may be out of memory
+        const hadFace = e.faces.some(f => !f.data);
+        e.faces = e.faces.filter(f => f.data);
+        e.log = [...e.log.filter(k => k === 's'), ...e.faces.map(() => 'f')];
+        if (!e.full) { e.mode = 'quick'; again = true; }
+        else if (hadFace) paint();
+        toast(hadFace ? "The artist couldn't fix that face. Try again." : "The artist couldn't draw this one. Check the internet connection and try again.");
+      } else toast('Something went wrong drawing that one. Try another picture.');
     }
-  } while (again);
+  }
   busy = false;
-  $('working').hidden = true;
-  $('save').disabled = !(ed && ed.ready);
+  controls();
 }
+function controls() {
+  const art = !!ed && ed.mode === 'artist';
+  $('working').hidden = !busy;
+  $('save').disabled = busy || !(ed && ed.ready);
+  for (const id of ['quick', 'artist', 'faceTool', 'eraser', 'undo', 'detail', 'thick']) $(id).disabled = busy;
+  $('quick').setAttribute('aria-pressed', !art);
+  $('artist').setAttribute('aria-pressed', art);
+  $('faceTool').hidden = !art;
+  $('undo').hidden = !(ed && undoable().length);
+}
+// Faces only show in the artist's drawing, so only undo them there.
+const undoable = () => ed.log.filter(k => k === 's' || ed.mode === 'artist');
+function setMode(mode) {
+  if (busy || !ed || ed.mode === mode) return;
+  ed.mode = mode; setTool(null); redraw();
+}
+$('quick').onclick = () => setMode('quick');
+$('artist').onclick = () => setMode('artist');
+
 function paint() {
   const g = $('art').getContext('2d');
   $('art').width = ed.lines.width; $('art').height = ed.lines.height;
   g.drawImage(ed.lines, 0, 0);
-  ed.strokes.forEach(s => rub(g, s, 0));
-  $('undo').hidden = !ed.strokes.length;
+  ed.strokes.forEach(s => trail(g, s, 0, '#fff'));
 }
 // strokes: { r, pts: [x, y, x, y...] }, all as fractions of the picture width
-function rub(g, s, from) {
+function trail(g, s, from, color) {
   const W = g.canvas.width, p = s.pts;
-  g.strokeStyle = '#fff'; g.lineCap = g.lineJoin = 'round'; g.lineWidth = s.r * 2 * W;
+  g.strokeStyle = color; g.lineCap = g.lineJoin = 'round'; g.lineWidth = s.r * 2 * W;
   g.beginPath(); g.moveTo(p[from] * W, p[from + 1] * W);
   g.lineTo(p[from] * W + 0.01, p[from + 1] * W);
   for (let i = from + 2; i < p.length; i += 2) g.lineTo(p[i] * W, p[i + 1] * W);
   g.stroke();
 }
-let erasing = false, bigEraser = false, stroke = null;
-function setEraser(on) {
-  erasing = on; stroke = null;
-  $('eraser').setAttribute('aria-pressed', on);
-  $('eraserBig').hidden = !on;
-  $('art').classList.toggle('erasing', on);
-  $('undo').hidden = !(ed && ed.strokes.length);
+let tool = null, bigEraser = false, stroke = null; // tool: null | 'erase' | 'face'
+function setTool(t) {
+  tool = t; stroke = null;
+  $('eraser').setAttribute('aria-pressed', t === 'erase');
+  $('eraserBig').hidden = t !== 'erase';
+  $('faceTool').setAttribute('aria-pressed', t === 'face');
+  $('hint').hidden = t !== 'face';
+  $('art').classList.toggle('tool', !!t);
+  controls();
 }
-$('eraser').onclick = () => setEraser(!erasing);
+$('eraser').onclick = () => setTool(tool === 'erase' ? null : 'erase');
+$('faceTool').onclick = () => setTool(tool === 'face' ? null : 'face');
 $('eraserBig').onclick = () => { bigEraser = !bigEraser; $('eraserBig').setAttribute('aria-pressed', bigEraser); };
-$('undo').onclick = () => { ed.strokes.pop(); if (ed.lines) paint(); };
+$('undo').onclick = () => {
+  const kind = undoable().pop();
+  ed.log.splice(ed.log.lastIndexOf(kind), 1);
+  if (kind === 'f') { ed.faces.pop(); redraw(); }
+  else { ed.strokes.pop(); paint(); controls(); }
+};
 function point(e) {
   const c = $('art'), b = c.getBoundingClientRect(), edge = c.clientLeft;
   return [(e.clientX - b.left - edge) / c.clientWidth, (e.clientY - b.top - edge) / c.clientWidth];
 }
+const toolColor = () => tool === 'face' ? '#2f7fe0' : '#fff';
 $('art').onpointerdown = e => {
-  if (!erasing || !ed.ready || stroke) return;
+  if (!tool || busy || !ed.ready || stroke) return;
   e.preventDefault();
   $('art').setPointerCapture(e.pointerId);
-  stroke = { r: bigEraser ? 0.06 : 0.022, pts: point(e), pid: e.pointerId };
-  rub($('art').getContext('2d'), stroke, 0);
+  stroke = { r: tool === 'face' ? 0.006 : bigEraser ? 0.06 : 0.022, pts: point(e), pid: e.pointerId };
+  trail($('art').getContext('2d'), stroke, 0, toolColor());
 };
 $('art').onpointermove = e => {
   if (!stroke || e.pointerId !== stroke.pid) return;
   stroke.pts.push(...point(e));
-  rub($('art').getContext('2d'), stroke, stroke.pts.length - 4);
+  trail($('art').getContext('2d'), stroke, stroke.pts.length - 4, toolColor());
 };
 $('art').onpointerup = $('art').onpointercancel = e => {
   if (!stroke || e.pointerId !== stroke.pid) return;
-  ed.strokes.push({ r: stroke.r, pts: stroke.pts });
-  stroke = null; $('undo').hidden = false;
+  const s = stroke;
+  stroke = null;
+  if (tool === 'face') {
+    if (e.type === 'pointercancel') { paint(); return; }
+    ed.faces.push(faceFrom(s.pts)); ed.log.push('f');
+    setTool(null); redraw();
+  } else {
+    ed.strokes.push({ r: s.r, pts: s.pts }); ed.log.push('s');
+    controls();
+  }
 };
+// Turn a drawn circle (or just a tap) into the oval to redraw and the slightly
+// larger part of the photo the artist looks at.
+function faceFrom(pts) {
+  const xs = pts.filter((_, i) => i % 2 === 0), ys = pts.filter((_, i) => i % 2);
+  const tall = ed.page.h / ed.page.w;
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  let rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
+  if (Math.max(rx, ry) < 0.03) { rx = 0.13 * Math.min(1, tall); ry = rx * 1.3; }
+  rx = Math.max(rx, ry * 0.5); ry = Math.max(ry, rx * 0.5);
+  const x = (x0 + x1) / 2, y = (y0 + y1) / 2, m = 1.3;
+  const cx = Math.max(0, x - rx * m), cy = Math.max(0, y - ry * m);
+  return { x, y, rx, ry, cx, cy, cw: Math.min(1, x + rx * m) - cx, ch: Math.min(tall, y + ry * m) - cy };
+}
 $('detail').onchange = $('thick').onchange = redraw;
 $('cancel').onclick = () => $('editor').close();
 // 'close' arrives late, and by then the next picture may already be open.
-$('editor').addEventListener('close', () => { if (!$('editor').open) { ed = null; stroke = null; } });
+$('editor').addEventListener('close', () => {
+  if ($('editor').open) return;
+  ed = null; stroke = null;
+  // Don't leave the artist working on a picture nobody is waiting for.
+  if (!artist.idle()) { artist.stop('closed'); artist.ready = false; }
+});
 $('save').onclick = async () => {
   const e = ed;
   if (!e || !e.ready || $('save').disabled) return;
   $('save').disabled = true;
   try {
     const art = await toBlob($('art'), 'image/png');
-    Object.assign(e.page, { art, detail: +$('detail').value, thick: +$('thick').value, caption: $('caption').value.trim(), strokes: e.strokes });
+    Object.assign(e.page, { art, detail: +$('detail').value, thick: +$('thick').value, caption: $('caption').value.trim(), strokes: e.strokes, mode: e.mode, full: e.full, faces: e.faces, log: e.log });
     if (e.isNew) { e.page.order = pages.length; pages.push(e.page); }
     await putPages(e.page);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});

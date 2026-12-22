@@ -1,2 +1,8 @@
 .DS_Store
 .claude/
+# test photos stay on this Mac
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[hH][eE][iI][cC]
+*.[wW][eE][bB][pP]

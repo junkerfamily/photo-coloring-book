@@ -68,13 +68,19 @@
     <p id="working" role="status">Drawing your page…</p>
   </div>
   <div class="tools">
+    <div class="styles" role="group" aria-label="Kind of drawing">
+      <button id="quick" aria-pressed="true"><b>Quick</b><span>Ready right away</span></button>
+      <button id="artist" aria-pressed="false"><b>Artist</b><span>Best for people</span></button>
+    </div>
     <label class="slide"><span>Fewer lines</span><input type="range" id="detail" min="0" max="1" step="0.05" aria-label="How many lines"><span>More lines</span></label>
     <label class="slide"><span>Thin</span><input type="range" id="thick" min="0" max="1" step="0.05" aria-label="Line thickness"><span>Thick</span></label>
     <div class="row">
+      <button class="chip" id="faceTool" aria-pressed="false" hidden>Fix a face</button>
       <button class="chip" id="eraser" aria-pressed="false">Eraser</button>
       <button class="chip" id="eraserBig" aria-pressed="false" hidden>Bigger</button>
       <button class="chip" id="undo" hidden>Undo</button>
     </div>
+    <p id="hint" hidden>Draw a circle around one face. The artist will take a closer look at it.</p>
     <label class="caption">Words under the picture <input id="caption" maxlength="40" autocomplete="off" placeholder="You can leave this empty"></label>
     <div class="row end">
       <button class="crayon white" id="cancel">Throw away</button>
