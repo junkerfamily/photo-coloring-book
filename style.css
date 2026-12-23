@@ -90,9 +90,23 @@ dialog { border: 0; padding: 0; margin: 0; width: 100vw; height: 100dvh; max-wid
 .row.end { justify-content: space-between; }
 .chip { min-height: 46px; padding: 0 18px; border: 2.5px solid var(--ink); border-radius: 23px; background: #fff; }
 .chip[aria-pressed=true] { background: var(--yellow); }
+.group { display: grid; gap: 12px; align-content: start; }
+.group .row:not(:has(> :not([hidden]))) { display: none; }
+.tabs { display: none; }
+/* Small screens show one group of tools at a time, so the picture stays big. */
+@media (max-width: 859px) {
+  .tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .tabs button { min-height: 44px; padding: 0; border: 0; border-bottom: 4px solid #d9d6e0; background: none; font-size: 16px; }
+  .tabs button[aria-pressed=true] { border-color: var(--ink); }
+  .group { min-height: 126px; }
+  .tools[data-tab=lines] .group:not([data-group=lines]), .tools[data-tab=shading] .group:not([data-group=shading]),
+  .tools[data-tab=fix] .group:not([data-group=fix]), .tools[data-tab=words] .group:not([data-group=words]) { display: none; }
+  .slide { gap: 8px; }
+}
 @media (min-width: 860px) {
   #editor[open] { grid-template: 1fr / minmax(0, 1fr) 400px; }
   .tools { align-content: center; gap: 22px; padding: 24px; }
+  .group { gap: 18px; }
 }
 @media (max-width: 420px) { .row.end .crayon { padding: 10px 14px; } }
 

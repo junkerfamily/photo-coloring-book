@@ -10,6 +10,8 @@
 // In:  { id, key, rgba?, w, h, detail 0..1, thick 0..1 }
 //      rgba is only needed the first time a given `key` (photo) is sent.
 // Out: { id, w, h, rgba }
+//
+// { id, type: 'gray', rgba, w, h } gives { id, gray: Uint8Array } instead.
 
 'use strict';
 
@@ -202,11 +204,31 @@ function lineArt(p, detail, thick) {
   return { w: W, h: H, rgba: out };
 }
 
+// A softened black and white copy of the photo, for shading under the lines.
+function grayPhoto(rgba, w, h) {
+  const n = w * h, L = new Float32Array(n), hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hist[(L[i] = 0.3 * rgba[i * 4] + 0.59 * rgba[i * 4 + 1] + 0.11 * rgba[i * 4 + 2]) | 0]++;
+  let lo = 0, hi = 255;
+  for (let c = 0; lo < 255 && (c += hist[lo]) < n * 0.01;) lo++;
+  for (let c = 0; hi > 0 && (c += hist[hi]) < n * 0.01;) hi--;
+  const span = Math.max(50, hi - lo);
+  for (let i = 0; i < n; i++) L[i] = Math.min(1, Math.max(0, (L[i] - lo) / span));
+  const r = Math.max(2, Math.round(Math.max(w, h) / 360));
+  const soft = guidedFilter(L, w, h, r, 0.003), out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = Math.min(255, Math.max(0, soft[i] * 255));
+  return out;
+}
+
 let cache = { key: null, prep: null };
 
 if (typeof self !== 'undefined' && typeof window === 'undefined') {
   self.onmessage = ({ data: m }) => {
     try {
+      if (m.type === 'gray') {
+        const gray = grayPhoto(new Uint8ClampedArray(m.rgba), m.w, m.h);
+        self.postMessage({ id: m.id, gray }, [gray.buffer]);
+        return;
+      }
       if (m.rgba) cache = { key: m.key, prep: prepare(new Uint8ClampedArray(m.rgba), m.w, m.h) };
       if (cache.key !== m.key) throw new Error('photo not loaded');
       const r = lineArt(cache.prep, m.detail, m.thick);

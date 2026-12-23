@@ -44,7 +44,8 @@ const putPages = (...list) => store('readwrite', s => { list.forEach(p => s.put(
   .catch(() => toast('This device is out of room, so the page may not be here next time.'));
 
 // page: { id, order, photo: Blob, art: Blob, w, h, detail, thick, strokes, caption,
-//         mode: 'quick' | 'artist', full, faces, log }   (last four missing on older pages)
+//         mode: 'quick' | 'artist', full, faces, log,    (missing on older pages)
+//         shade, dark, noLines }                         (missing on older pages)
 let pages = [];
 
 /* ---------- Small helpers ---------- */
@@ -344,7 +345,7 @@ async function newPage(photo) {
   openEditor({
     id: Date.now() + '-' + Math.random().toString(36).slice(2, 7), photo: blob,
     w: Math.max(8, Math.round(photo.width * s)), h: Math.max(8, Math.round(photo.height * s)),
-    detail: 0.3, thick: 0.5, strokes: [], caption: '', mode: 'quick', full: null, faces: [],
+    detail: 0.3, thick: 0.5, strokes: [], caption: '', mode: 'quick', full: null, faces: [], shade: 0, dark: 0.3, noLines: false,
   }, photo, true);
 }
 async function editPage(p) {
@@ -363,14 +364,25 @@ function openEditor(page, photo, isNew) {
     px: g.getImageData(0, 0, page.w, page.h), lines: null, ready: false,
     mode: page.mode || 'quick', full: page.full || null,
     log: page.log ? page.log.slice() : strokes.map(() => 's'),
+    noLines: !!page.noLines, gray: null,
   };
+  $('shade').value = page.shade || 0; $('dark').value = page.dark ?? 0.3;
   $('detail').value = page.detail; $('thick').value = page.thick; $('caption').value = page.caption;
   $('save').textContent = isNew ? 'Add to my book' : 'Save';
   $('cancel').textContent = isNew ? 'Throw away' : 'Cancel';
   $('art').width = page.w * 2; $('art').height = page.h * 2;
-  setTool(null);
+  setTool(null); setTab('lines');
   $('editor').showModal();
   redraw();
+  const e = ed, copy = g.getImageData(0, 0, page.w, page.h).data.buffer;
+  e.grayReady = quickDrawer.ask({ type: 'gray', rgba: copy, w: page.w, h: page.h }, [copy]).then(r => {
+    e.gray = r.gray;
+    if (ed === e && e.lines && !busy && !stroke) paint();
+  });
+  e.grayReady.catch(err => {
+    console.error(err);
+    if (ed === e) toast("Shading isn't working for this picture.");
+  });
 }
 
 async function makeLines(e) {
@@ -426,11 +438,14 @@ function controls() {
   const art = !!ed && ed.mode === 'artist';
   $('working').hidden = !busy;
   $('save').disabled = busy || !(ed && ed.ready);
-  for (const id of ['quick', 'artist', 'faceTool', 'eraser', 'undo', 'detail', 'thick']) $(id).disabled = busy;
+  for (const id of ['quick', 'artist', 'faceTool', 'eraser', 'undo', 'detail', 'thick', 'shade', 'dark', 'noLines']) $(id).disabled = busy;
   $('quick').setAttribute('aria-pressed', !art);
   $('artist').setAttribute('aria-pressed', art);
   $('faceTool').hidden = !art;
   $('undo').hidden = !(ed && undoable().length);
+  const shaded = +$('shade').value > 0;
+  $('darkRow').hidden = $('noLines').hidden = !shaded;
+  $('noLines').setAttribute('aria-pressed', !!ed && ed.noLines);
 }
 // Faces only show in the artist's drawing, so only undo them there.
 const undoable = () => ed.log.filter(k => k === 's' || ed.mode === 'artist');
@@ -438,14 +453,40 @@ function setMode(mode) {
   if (busy || !ed || ed.mode === mode) return;
   ed.mode = mode; setTool(null); redraw();
 }
+function setTab(name) {
+  document.querySelector('.tools').dataset.tab = name;
+  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === name));
+}
+document.querySelectorAll('.tabs button').forEach(b => {
+  b.onclick = () => { if (!stroke) { setTool(null); setTab(b.dataset.tab); } };
+});
 $('quick').onclick = () => setMode('quick');
 $('artist').onclick = () => setMode('artist');
 
 function paint() {
   const g = $('art').getContext('2d');
   $('art').width = ed.lines.width; $('art').height = ed.lines.height;
-  g.drawImage(ed.lines, 0, 0);
+  g.fillStyle = '#fff'; g.fillRect(0, 0, g.canvas.width, g.canvas.height);
+  const shade = +$('shade').value;
+  if (shade > 0 && ed.gray) {
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(shading(ed, shade, +$('dark').value), 0, 0, g.canvas.width, g.canvas.height);
+  }
+  if (!(shade > 0 && ed.noLines)) {
+    g.globalCompositeOperation = 'multiply';
+    g.drawImage(ed.lines, 0, 0);
+    g.globalCompositeOperation = 'source-over';
+  }
   ed.strokes.forEach(s => trail(g, s, 0, '#fff'));
+}
+// The gray photo, lightened so crayons show up on it.
+function shading({ gray, page: { w, h } }, amount, dark) {
+  const gamma = 0.45 * 4 ** dark, depth = amount * (0.75 + 0.25 * dark), tone = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) tone[i] = 255 * (1 - depth * (1 - (i / 255) ** gamma));
+  const c = makeCanvas(w, h), img = new ImageData(w, h), d = img.data;
+  for (let i = 0; i < gray.length; i++) { d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = tone[gray[i]]; d[i * 4 + 3] = 255; }
+  c.getContext('2d').putImageData(img, 0, 0);
+  return c;
 }
 // strokes: { r, pts: [x, y, x, y...] }, all as fractions of the picture width
 function trail(g, s, from, color) {
@@ -519,6 +560,16 @@ function faceFrom(pts) {
   return { x, y, rx, ry, cx, cy, cw: Math.min(1, x + rx * m) - cx, ch: Math.min(tall, y + ry * m) - cy };
 }
 $('detail').onchange = $('thick').onchange = redraw;
+let painting = false;
+$('shade').oninput = $('dark').oninput = () => {
+  if (painting) return;
+  painting = true;
+  requestAnimationFrame(() => {
+    painting = false;
+    if (ed && ed.lines && !busy) { paint(); controls(); }
+  });
+};
+$('noLines').onclick = () => { ed.noLines = !ed.noLines; paint(); controls(); };
 $('cancel').onclick = () => $('editor').close();
 // 'close' arrives late, and by then the next picture may already be open.
 $('editor').addEventListener('close', () => {
@@ -532,8 +583,11 @@ $('save').onclick = async () => {
   if (!e || !e.ready || $('save').disabled) return;
   $('save').disabled = true;
   try {
-    const art = await toBlob($('art'), 'image/png');
-    Object.assign(e.page, { art, detail: +$('detail').value, thick: +$('thick').value, caption: $('caption').value.trim(), strokes: e.strokes, mode: e.mode, full: e.full, faces: e.faces, log: e.log });
+    const shade = +$('shade').value, dark = +$('dark').value;
+    if (shade > 0 && !e.gray) await e.grayReady.catch(() => {});
+    paint(); // make sure the latest slider position is what gets saved
+    const art = shade > 0 ? await toBlob($('art'), 'image/jpeg', 0.92) : await toBlob($('art'), 'image/png');
+    Object.assign(e.page, { art, detail: +$('detail').value, thick: +$('thick').value, caption: $('caption').value.trim(), strokes: e.strokes, mode: e.mode, full: e.full, faces: e.faces, log: e.log, shade, dark, noLines: e.noLines });
     if (e.isNew) { e.page.order = pages.length; pages.push(e.page); }
     await putPages(e.page);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
